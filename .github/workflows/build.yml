@@ -114,18 +114,18 @@ jobs:
           import re
           p = Path("app/src/main/AndroidManifest.xml")
           s = p.read_text()
-          match = re.search(r'<application\\b[^>]*>', s, flags=re.DOTALL)
+          match = re.search(r'<application\b[^>]*>', s, flags=re.DOTALL)
           if not match:
               raise SystemExit("Could not locate the <application> element in AndroidManifest.xml")
           tag = match.group(0)
           icon = 'android:icon="@mipmap/ic_launcher"'
           round_icon = 'android:roundIcon="@mipmap/ic_launcher_round"'
-          if re.search(r'\\bandroid:icon\\s*=', tag):
-              tag = re.sub(r'android:icon\\s*=\\s*"[^"]*"', icon, tag, count=1)
+          if re.search(r'\bandroid:icon\s*=', tag):
+              tag = re.sub(r'android:icon\s*=\s*"[^"]*"', icon, tag, count=1)
           else:
               tag = tag[:-1] + ' ' + icon + '>'
-          if re.search(r'\\bandroid:roundIcon\\s*=', tag):
-              tag = re.sub(r'android:roundIcon\\s*=\\s*"[^"]*"', round_icon, tag, count=1)
+          if re.search(r'\bandroid:roundIcon\s*=', tag):
+              tag = re.sub(r'android:roundIcon\s*=\s*"[^"]*"', round_icon, tag, count=1)
           else:
               tag = tag[:-1] + ' ' + round_icon + '>'
           s = s[:match.start()] + tag + s[match.end():]
