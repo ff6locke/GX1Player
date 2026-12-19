@@ -55,9 +55,22 @@ jobs:
             exit 1
           fi
 
-      - name: Build debug APK
+      - name: Build debug APK (retry transient repository rate limits)
         working-directory: extracted/gx1-player
-        run: gradle --no-daemon --refresh-dependencies assembleDebug
+        run: |
+          for attempt in 1 2 3 4; do
+            echo "Gradle build attempt ${attempt}/4"
+            if gradle --no-daemon assembleDebug; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 4 ]; then
+              delay=$((attempt * 30))
+              echo "Build failed; waiting ${delay}s before retry (dependency cache will be reused)"
+              sleep "$delay"
+            fi
+          done
+          echo "Gradle build failed after 4 attempts"
+          exit 1
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
