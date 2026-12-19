@@ -111,13 +111,28 @@ jobs:
           cp app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
           python3 - <<'PY'
           from pathlib import Path
+          import re
           p = Path("app/src/main/AndroidManifest.xml")
           s = p.read_text()
-          if 'android:icon="@mipmap/ic_launcher"' not in s:
-              s = s.replace('<application\n', '<application\n        android:icon="@mipmap/ic_launcher"\n        android:roundIcon="@mipmap/ic_launcher_round"\n', 1)
+          match = re.search(r'<application\\b[^>]*>', s, flags=re.DOTALL)
+          if not match:
+              raise SystemExit("Could not locate the <application> element in AndroidManifest.xml")
+          tag = match.group(0)
+          icon = 'android:icon="@mipmap/ic_launcher"'
+          round_icon = 'android:roundIcon="@mipmap/ic_launcher_round"'
+          if re.search(r'\\bandroid:icon\\s*=', tag):
+              tag = re.sub(r'android:icon\\s*=\\s*"[^"]*"', icon, tag, count=1)
+          else:
+              tag = tag[:-1] + ' ' + icon + '>'
+          if re.search(r'\\bandroid:roundIcon\\s*=', tag):
+              tag = re.sub(r'android:roundIcon\\s*=\\s*"[^"]*"', round_icon, tag, count=1)
+          else:
+              tag = tag[:-1] + ' ' + round_icon + '>'
+          s = s[:match.start()] + tag + s[match.end():]
           p.write_text(s)
-          if 'android:icon="@mipmap/ic_launcher"' not in s:
-              raise SystemExit("Could not set launcher icon in manifest")
+          if icon not in tag or round_icon not in tag:
+              raise SystemExit("Could not set launcher icon attributes on the application element")
+          print("Launcher icon attributes installed on the application element.")
           PY
       - name: Upgrade Media3 audio engine
         working-directory: ${{ env.PROJECT_DIR }}
