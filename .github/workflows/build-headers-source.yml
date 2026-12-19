@@ -46,6 +46,15 @@ jobs:
             exit 1
           fi
 
+      - name: Remove unavailable Media3 float-output call
+        working-directory: extracted/gx1-player
+        run: |
+          sed -i '/setEnableFloatOutput/d' app/src/main/java/com/example/gx1player/PassthroughRenderersFactory.kt
+          if grep -n 'setEnableFloatOutput' app/src/main/java/com/example/gx1player/PassthroughRenderersFactory.kt; then
+            echo "Unsupported float-output call remains"
+            exit 1
+          fi
+
       - name: Build debug APK
         working-directory: extracted/gx1-player
         run: gradle --no-daemon --refresh-dependencies assembleDebug
