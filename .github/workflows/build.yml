@@ -34,9 +34,26 @@ jobs:
           ref: ${{ inputs.source_branch || github.ref }}
       - name: Extract project
         run: |
+          set -euo pipefail
           test -f "$ZIP_FILE"
-          unzip -oq "$ZIP_FILE" -d .
+          EXTRACT_DIR="$RUNNER_TEMP/gx1-player-source"
+          rm -rf "$EXTRACT_DIR" "$PROJECT_DIR"
+          mkdir -p "$EXTRACT_DIR" "$PROJECT_DIR"
+          unzip -oq "$ZIP_FILE" -d "$EXTRACT_DIR"
+          if [ -f "$EXTRACT_DIR/settings.gradle.kts" ]; then
+            SOURCE_ROOT="$EXTRACT_DIR"
+          else
+            mapfile -t SETTINGS_FILES < <(find "$EXTRACT_DIR" -mindepth 2 -maxdepth 5 -type f -name settings.gradle.kts)
+            if [ "${#SETTINGS_FILES[@]}" -ne 1 ]; then
+              echo "::error::Expected exactly one settings.gradle.kts in uploaded ZIP; found ${#SETTINGS_FILES[@]}"
+              find "$EXTRACT_DIR" -maxdepth 4 -type f | head -80
+              exit 1
+            fi
+            SOURCE_ROOT="${SETTINGS_FILES[0]%/settings.gradle.kts}"
+          fi
+          cp -a "$SOURCE_ROOT"/. "$PROJECT_DIR"/
           test -f "$PROJECT_DIR/settings.gradle.kts"
+          echo "Prepared Android project from: $SOURCE_ROOT"
       - name: Register Android video Open with support
         run: |
           python3 .github/scripts/register_video_open_with.py "$PROJECT_DIR"
