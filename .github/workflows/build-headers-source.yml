@@ -37,6 +37,15 @@ jobs:
         with:
           gradle-version: '8.7'
 
+      - name: Remove unsupported APK output naming hook
+        working-directory: extracted/gx1-player
+        run: |
+          sed -i '/output\.outputFileName\.set(/d' app/build.gradle.kts
+          if grep -n 'outputFileName' app/build.gradle.kts; then
+            echo "Unsupported outputFileName reference remains; inspect build.gradle.kts"
+            exit 1
+          fi
+
       - name: Build debug APK
         working-directory: extracted/gx1-player
         run: gradle --no-daemon --refresh-dependencies assembleDebug
