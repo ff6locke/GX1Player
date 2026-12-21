@@ -1,4 +1,5 @@
 name: Build GX1 Player APK
+# Rebuild trigger for uploaded source
 'on':
   push:
     branches: [ main, aspect-ratio-parity, media3-repeat-fix, fix/m2ts-duration-seek, fix/vlc-native-fast-seek, build1251-decoder-switch, build1272-vout-diagnostics, build1347-clean-overlay ]
