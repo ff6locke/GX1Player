@@ -97,12 +97,45 @@ object Gx1CallerHeaders {
         return if (uri != null && uri == owner) headers else emptyMap()
     }
 
+    // The caller URI LibVLC is currently streaming, so other players can stay off it.
+    @Volatile private var libVlcActiveUri: String? = null
+
+    fun libVlcOpened(uri: Uri) {
+        libVlcActiveUri = uri.toString()
+    }
+
+    fun libVlcReleased() {
+        libVlcActiveUri = null
+    }
+
+    /**
+     * True while LibVLC is playing the caller's URI. Callers such as CinePlanetEX often
+     * hand over their own single-consumer local server, so a second player (e.g. the
+     * Media3 instance kept for the controller UI) must not open another stream to it.
+     */
+    fun isCallerUriBusyInLibVlc(uri: String?): Boolean {
+        val owner = ownerUri ?: return false
+        return uri != null && uri == owner && libVlcActiveUri == owner
+    }
+
+    /** A server on this device (the caller's own local proxy); it needs no proxy in front. */
+    fun isLoopback(uri: Uri): Boolean {
+        val host = uri.host?.lowercase()?.trim('[', ']') ?: return false
+        return host == "127.0.0.1" || host == "localhost" || host == "::1"
+    }
+
     /**
      * The URI LibVLC should open: the original one, or a loopback proxy URI when the
      * caller sent headers LibVLC cannot send itself (anything but User-Agent / Referer).
      */
     fun libVlcUri(uri: Uri): Uri {
         if (uri.scheme != "http" && uri.scheme != "https") return uri
+        if (isLoopback(uri)) {
+            if (headersFor(uri.toString()).isNotEmpty()) {
+                Log.i(TAG, "Caller URI is on this device; LibVLC opens it directly without the header proxy")
+            }
+            return uri
+        }
         val h = headersFor(uri.toString())
         if (h.keys.all { it.lowercase() in LIBVLC_OPTION_HEADERS }) return uri
         return try {
@@ -395,7 +428,12 @@ else:
         val http = androidx.media3.datasource.DefaultHttpDataSource.Factory()
             .setAllowCrossProtocolRedirects(true)
         val headerAware = androidx.media3.datasource.ResolvingDataSource.Factory(http) { spec ->
-            val headers = com.example.gx1player.playback.Gx1CallerHeaders.headersFor(mediaUri?.toString())
+            val current = mediaUri?.toString()
+            if (com.example.gx1player.playback.Gx1CallerHeaders.isCallerUriBusyInLibVlc(current)) {
+                // LibVLC is already streaming this caller URI; don't open a competing connection.
+                throw java.io.IOException("GX1: caller URI is playing in LibVLC; Media3 stays off it")
+            }
+            val headers = com.example.gx1player.playback.Gx1CallerHeaders.headersFor(current)
             if (headers.isNotEmpty()) spec.withAdditionalHeaders(headers) else spec
         }
         return androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
@@ -467,6 +505,19 @@ else:
     if not assign:
         raise SystemExit("Could not find 'mediaPlayer.media = media' in Gx1LibVlcEngine.open")
     e = insert_before_line(e, assign.start(), "Gx1CallerHeaders.addLibVlcOptions(media, uri)")
+
+    # Single-connection rule: Media3 stays off the caller URI while LibVLC plays it.
+    # This needs a release() hook to clear the flag; without one, skip the rule rather
+    # than risk blocking Media3 after LibVLC is gone.
+    release_match = re.search(r"fun\s+release\(\s*\)\s*\{", e)
+    if release_match:
+        assign = re.compile(r"mediaPlayer\.(?:media\s*=\s*media\b|setMedia\(\s*media\s*\))").search(e, open_body)
+        e = insert_before_line(e, assign.start(), "Gx1CallerHeaders.libVlcOpened(uri)")
+        release_match = re.search(r"fun\s+release\(\s*\)\s*\{", e)
+        e = insert_after_line(e, release_match.end() - 1, "    Gx1CallerHeaders.libVlcReleased()")
+        print("LibVLC: Media3 stays off the caller URI while LibVLC plays it.")
+    else:
+        print("Gx1LibVlcEngine has no release(); single-connection rule not installed.")
 
     engine_path.write_text(e)
     print(f"LibVLC: {media_count} Media(libVlc, uri) call(s) routed; User-Agent/Referer sent as media options.")
