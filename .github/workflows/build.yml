@@ -1,7 +1,7 @@
 name: Build GX1 Player APK
 'on':
   push:
-    branches: [ main, aspect-ratio-parity, media3-repeat-fix, fix/m2ts-duration-seek ]
+    branches: [ main, aspect-ratio-parity, media3-repeat-fix, fix/m2ts-duration-seek, fix/vlc-native-fast-seek, build1251-decoder-switch, build1272-vout-diagnostics, build1347-clean-overlay ]
     paths:
       - 'gx1-player.zip'
       - '.github/workflows/build.yml'
@@ -37,6 +37,9 @@ jobs:
           test -f "$ZIP_FILE"
           unzip -oq "$ZIP_FILE" -d .
           test -f "$PROJECT_DIR/settings.gradle.kts"
+      - name: Register Android video Open with support
+        run: |
+          python3 .github/scripts/register_video_open_with.py "$PROJECT_DIR"
       - name: Locate M2TS playback engine source
         run: python3 .github/scripts/locate_m2ts_engine.py "$PROJECT_DIR"
       - name: Add TrueHD MAT packetizer source
@@ -108,13 +111,28 @@ jobs:
           cp app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
           python3 - <<'PY'
           from pathlib import Path
+          import re
           p = Path("app/src/main/AndroidManifest.xml")
           s = p.read_text()
-          if 'android:icon="@mipmap/ic_launcher"' not in s:
-              s = s.replace('<application\n', '<application\n        android:icon="@mipmap/ic_launcher"\n        android:roundIcon="@mipmap/ic_launcher_round"\n', 1)
+          match = re.search(r'<application\b[^>]*>', s, flags=re.DOTALL)
+          if not match:
+              raise SystemExit("Could not locate the <application> element in AndroidManifest.xml")
+          tag = match.group(0)
+          icon = 'android:icon="@mipmap/ic_launcher"'
+          round_icon = 'android:roundIcon="@mipmap/ic_launcher_round"'
+          if re.search(r'\bandroid:icon\s*=', tag):
+              tag = re.sub(r'android:icon\s*=\s*"[^"]*"', icon, tag, count=1)
+          else:
+              tag = tag[:-1] + ' ' + icon + '>'
+          if re.search(r'\bandroid:roundIcon\s*=', tag):
+              tag = re.sub(r'android:roundIcon\s*=\s*"[^"]*"', round_icon, tag, count=1)
+          else:
+              tag = tag[:-1] + ' ' + round_icon + '>'
+          s = s[:match.start()] + tag + s[match.end():]
           p.write_text(s)
-          if 'android:icon="@mipmap/ic_launcher"' not in s:
-              raise SystemExit("Could not set launcher icon in manifest")
+          if icon not in tag or round_icon not in tag:
+              raise SystemExit("Could not set launcher icon attributes on the application element")
+          print("Launcher icon attributes installed on the application element.")
           PY
       - name: Upgrade Media3 audio engine
         working-directory: ${{ env.PROJECT_DIR }}
@@ -786,11 +804,17 @@ jobs:
           button_start = s.rfind('val menuButton = Button(this).apply {', 0, gear)
           if button_start < 0:
               raise SystemExit("Playback gear button declaration not found")
-          bg = s.index('background = GradientDrawable().apply {', gear)
-          click = s.index('setOnClickListener { showMenu() }', bg)
-          s = s[:bg] + '''background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+          bg = s.find('background = GradientDrawable().apply {', gear)
+          if bg >= 0:
+              click = s.find('setOnClickListener { showMenu() }', bg)
+              if click >= 0:
+                  s = s[:bg] + '''background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
                       elevation = 0f
                       ''' + s[click:]
+              else:
+                  print("No custom gear click listener found; leaving existing background unchanged.")
+          else:
+              print("Custom gear has no GradientDrawable background; leaving its existing styling unchanged.")
           s = s.replace('''val menuParams = FrameLayout.LayoutParams(
                       72,
                       72,''','''val menuParams = FrameLayout.LayoutParams(
@@ -1791,6 +1815,8 @@ jobs:
               implementation("androidx.media3:media3-ui:$media3")
               implementation("androidx.media3:media3-common:$media3")
               implementation("androidx.media3:media3-extractor:$media3")
+              implementation("androidx.media3:media3-exoplayer-hls:$media3")
+              implementation("androidx.media3:media3-exoplayer-dash:$media3")
               implementation("androidx.core:core-ktx:1.13.1")
               implementation("androidx.appcompat:appcompat:1.7.0")
           }
@@ -3842,8 +3868,8 @@ jobs:
           if "isMinifyEnabled = true" not in s:
               old = "            isMinifyEnabled = false"
               new = nl.join([
-                  "            isMinifyEnabled = true",
-                  "            isShrinkResources = true",
+                  "            isMinifyEnabled = false",
+                  "            isShrinkResources = false",
                   '            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")'
               ])
               if old not in s:
@@ -3852,6 +3878,9 @@ jobs:
           Path("app/proguard-rules.pro").write_text(nl.join([
               "# Preserve LibVLC JNI and reflection wrappers.",
               "-keep class org.videolan.libvlc.** { *; }",
+              "# Media3 HLS/DASH classes are loaded by name at runtime; keep them through R8",
+              "-keep class androidx.media3.** { *; }",
+              "-dontwarn androidx.media3.**",
               "-keepclasseswithmembernames class * {",
               "    native <methods>;",
               "}",
@@ -6274,6 +6303,38 @@ jobs:
           p.write_text(s)
           print("LibVLC and MediaPlayer construction now report distinct failure stages.")
           PY
+      - name: Catch all LibVLC start-up failures
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path("app/src/main/java/com/example/gx1player/MainActivity.kt")
+          s = p.read_text()
+          if "LIBVLC START FAILED" in s:
+              print("Already patched; skipping.")
+              raise SystemExit(0)
+          pattern = re.compile(
+              r"(?P<indent>[ \t]*)\}\s*catch\s*\(\s*e\s*:\s*(?:Exception|Throwable)\s*\)\s*\{\s*\n"
+              r"(?P<body_indent>[ \t]*)mainVlcEngine\?\.release\(\)"
+          )
+          m = pattern.search(s)
+          if not m:
+              for i, line in enumerate(s.splitlines(), 1):
+                  if "mainVlcEngine" in line or "catch (" in line:
+                      print(f"{i}: {line}")
+              raise SystemExit("LibVLC start-up catch anchor missing (see lines above)")
+          indent = m.group("indent")
+          body = m.group("body_indent")
+          write = (
+              f"{indent}}} catch (e: Throwable) {{\n"
+              f'{body}java.io.File(getExternalFilesDir(null), "gx1_crash.txt").appendText(\n'
+              f'{body}    "=== LIBVLC START FAILED " + java.util.Date() + "\\n" + e.stackTraceToString() + "\\n")\n'
+              f"{body}mainVlcEngine?.release()"
+          )
+          p.write_text(s[:m.start()] + write + s[m.end():])
+          print("LibVLC start-up catch now catches Throwable")
+          PY
       - name: Show VLC startup error
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
@@ -6319,8 +6380,7 @@ jobs:
               patch = """lines.add("")
           lines.add("LibVLC native log (this app process)")
           val nativeLog = runCatching {
-              val command = arrayOf("logcat", "-d", "-v", "time",
-                  "--pid=" + android.os.Process.myPid().toString(), "*:V")
+              val command = arrayOf("logcat", "-d", "-v", "time")
               val process = Runtime.getRuntime().exec(command)
               val output = process.inputStream.bufferedReader().use { it.readText() }
               process.waitFor()
@@ -7015,11 +7075,13 @@ jobs:
           s = s.replace('addTile("Library", "Browse saved folders") { showGX1Library() }',
                         'addTile("Library", "Browse folders and media") { chooseLibraryLocation() }')
           s = re.sub(r'addTile\("Open video",\s*"[^"]*"\)\s*\{\s*openVideoWithGX1Browser\(\)\s*\}',
-                     'addTile("Open video", "Choose a video") { chooseLibraryLocation(videoOnly = true) }', s, count=1)
+                     'addTile("Open video", "Browse internal and USB storage") { openVideoWithGX1Browser() }', s, count=1)
           s = s.replace('add("Open video file") { openVideoWithGX1Browser() }',
-                        'add("Open video file") { chooseLibraryLocation(videoOnly = true) }')
+                        'add("Open video file") { openVideoWithGX1Browser() }')
           s = s.replace('private fun chooseLibraryLocation() {',
                         'private fun chooseLibraryLocation(videoOnly: Boolean = false) {', 1)
+          # Open Video always uses the GX1 app's own storage browser on phones and TV.
+          # Do not launch Android's ACTION_OPEN_DOCUMENT picker here.
           s = s.replace('if (missing.isEmpty()) showLibrary("") else libraryPermissionRequest.launch(missing.toTypedArray())',
                         'if (missing.isEmpty()) showLibrary("", videoOnly) else libraryPermissionRequest.launch(missing.toTypedArray())', 1)
           s = s.replace('} else {\n                          browseExternalSdCard()\n                      }',
@@ -7928,6 +7990,376 @@ jobs:
           path: gx1-final-persistence-source.zip
           if-no-files-found: error
           retention-days: 30
+      - name: Keep LibVLC seek mode aligned with VLC for Android
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: python3 "$GITHUB_WORKSPACE/.github/scripts/enable_libvlc_fast_seek.py" "$GITHUB_WORKSPACE/${{ env.PROJECT_DIR }}"
+      - name: Match VLC for Android default precise seeking
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("app/src/main/java/com/example/gx1player/playback/Gx1LibVlcEngine.kt")
+          s = p.read_text()
+          replacements = [
+              ("mediaPlayer.setTime(seek)", "mediaPlayer.setTime(seek, false)", "deferred seek"),
+              ("mediaPlayer.setTime(target)", "mediaPlayer.setTime(target, false)", "user seek"),
+              ("mediaPlayer.setTime(seek, true)", "mediaPlayer.setTime(seek, false)", "deferred fast seek"),
+              ("mediaPlayer.setTime(target, true)", "mediaPlayer.setTime(target, false)", "user fast seek"),
+          ]
+          for old, new, label in replacements:
+              if old in s:
+                  s = s.replace(old, new)
+          if "mediaPlayer.setTime(seek, false)" not in s:
+              raise SystemExit("Deferred seek call not found after safe replacements")
+          if "mediaPlayer.setTime(target, false)" not in s:
+              raise SystemExit("User seek call not found after safe replacements")
+          if "mediaPlayer.setTime(seek, true)" in s or "mediaPlayer.setTime(target, true)" in s:
+              raise SystemExit("Fast seek call remains")
+          p.write_text(s)
+          print("Deferred-start and user seeks use LibVLC default precise mode (fast=false).")
+          PY
+      - name: Accumulate remote seek and seek once on release
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          engine = Path("app/src/main/java/com/example/gx1player/playback/Gx1LibVlcEngine.kt")
+          e = engine.read_text()
+          if "lastSeekRequestedAtMs" not in e:
+              e = e.replace(
+                  "    @Volatile private var reachedEnd = false",
+                  "    @Volatile private var reachedEnd = false\n    @Volatile private var lastSeekRequestedAtMs = 0L\n    @Volatile private var lastSeekTargetMs = 0L",
+                  1
+              )
+          # Keep the packaged EndReached handler unchanged. Its exact source
+          # differs across ZIP revisions; seek request diagnostics are added below.
+          method = """fun seekTo(positionMs: Long, durationOverrideMs: Long = 0L, fast: Boolean = false) {
+              checkActive()
+              val target = positionMs.coerceAtLeast(0L)
+              val duration = durationOverrideMs.takeIf { it > 0L } ?: durationMs()
+              lastSeekTargetMs = target
+              lastSeekRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+              reachedEnd = false
+              if (usesNormalizedPositionClock() && duration > 0L) {
+                  mediaPlayer.setPosition((target.toDouble() / duration.toDouble()).toFloat().coerceIn(0f, 1f))
+                  m2tsClockBaseMs = target
+                  m2tsClockStartedAtMs = android.os.SystemClock.elapsedRealtime()
+                  m2tsClockRunning = mediaPlayer.isPlaying
+              } else {
+                  // Keep LibVLC in precise timestamp mode. Ignore spurious EndReached
+                  // events emitted while it recovers from a long seek.
+                  android.util.Log.i("GX1-VLC-SEEK",
+                      "SEEK_REQUEST targetMs=$target durationMs=$duration beforeTimeMs=\${runCatching { mediaPlayer.time }.getOrDefault(-1L)} beforePosition=\${runCatching { mediaPlayer.position }.getOrDefault(-1f)} playing=\${runCatching { mediaPlayer.isPlaying }.getOrDefault(false)}}")
+                  mediaPlayer.setTime(target, fast)
+                  android.util.Log.i("GX1-VLC-SEEK",
+                      "SEEK_SUBMITTED targetMs=$target afterTimeMs=\${runCatching { mediaPlayer.time }.getOrDefault(-1L)} afterPosition=\${runCatching { mediaPlayer.position }.getOrDefault(-1f)} playing=\${runCatching { mediaPlayer.isPlaying }.getOrDefault(false)}}")
+                  // Diagnostic-only watchdog: observe LibVLC after seeking without changing player state.
+                  Thread({
+                      val delays = longArrayOf(0L, 1000L, 3000L, 5000L, 10000L)
+                      val watchdogStartMs = android.os.SystemClock.elapsedRealtime()
+                      for (delay in delays) {
+                          val waitMs = watchdogStartMs + delay - android.os.SystemClock.elapsedRealtime()
+                          if (waitMs > 0L) {
+                              try { Thread.sleep(waitMs) } catch (_: InterruptedException) { return@Thread }
+                          }
+                          val timeNow = runCatching { mediaPlayer.time }.getOrDefault(-1L)
+                          val positionNow = runCatching { mediaPlayer.position }.getOrDefault(-1f)
+                          val playingNow = runCatching { mediaPlayer.isPlaying }.getOrDefault(false)
+                          android.util.Log.i("GX1-VLC-SEEK",
+                              "SEEK_WATCHDOG delayMs=" + delay + " targetMs=" + target +
+                                  " timeMs=" + timeNow + " position=" + positionNow +
+                                  " playing=" + playingNow)
+                      }
+                  }, "gx1-vlc-seek-watchdog").apply {
+                      isDaemon = true
+                      start()
+                  }
+              }
+          }"""
+          e, n = re.subn(r"(?s)fun seekTo\([^)]*\).*?(?=\n\s*fun setRate\()", lambda _: method, e, count=1)
+          if n != 1 or "mediaPlayer.setTime(target, fast)" not in e or "lastSeekRequestedAtMs" not in e or "lastSeekTargetMs" not in e:
+              raise SystemExit("Could not install guarded precise LibVLC seek implementation")
+          # Replace the complete known EndReached branch literally. Avoid a broad
+          # regex here: it can span unrelated Kotlin blocks when ZIP formatting differs.
+          # Match the handler structurally; indentation can differ after ZIP extraction.
+          pattern = re.compile(
+              r"(?m)^([ \t]*)MediaPlayer\.Event\.EndReached -> \{\r?\n"
+              r"([ \t]*)reachedEnd = true\r?\n"
+              r"([ \t]*)m2tsClockRunning = false\r?\n"
+              r"([ \t]*)publish\(playing = false, opening = false, ended = true\)\r?\n"
+              r"([ \t]*)\}"
+          )
+          match = pattern.search(e)
+          if not match:
+              raise SystemExit("LibVLC EndReached handler structure not found; refusing to patch")
+          base, body1, body2, body3, closing = match.groups()
+          inner = body1
+          nested = inner + "    "
+          new_end_handler = (
+              f"{base}MediaPlayer.Event.EndReached -> {{\n"
+              f"{inner}val seekAgeMs = android.os.SystemClock.elapsedRealtime() - lastSeekRequestedAtMs\n"
+              f"{inner}val durationAtEndMs = durationMs()\n"
+              f"{inner}val timeAtEndMs = runCatching {{ mediaPlayer.time }}.getOrDefault(-1L)\n"
+              f"{inner}val isTransientPostSeekEnd = lastSeekRequestedAtMs > 0L &&\n"
+              f"{nested}seekAgeMs in 0L..90_000L &&\n"
+              f"{nested}durationAtEndMs > 0L &&\n"
+              f"{nested}lastSeekTargetMs < durationAtEndMs - 1_500L &&\n"
+              f"{nested}timeAtEndMs >= 0L && timeAtEndMs < durationAtEndMs - 1_500L\n"
+              f"{inner}if (isTransientPostSeekEnd) {{\n"
+              f'{nested}android.util.Log.w("GX1-VLC-SEEK",\n'
+              f'{nested}    "IGNORED_TRANSIENT_END ageMs=$seekAgeMs targetMs=$lastSeekTargetMs timeMs=$timeAtEndMs durationMs=$durationAtEndMs")\n'
+              f"{inner}}} else {{\n"
+              f"{nested}reachedEnd = true\n"
+              f"{nested}m2tsClockRunning = false\n"
+              f"{nested}publish(playing = false, opening = false, ended = true)\n"
+              f"{inner}}}\n"
+              f"{base}}}"
+          )
+          e, count = pattern.subn(lambda _: new_end_handler, e, count=1)
+          if count != 1 or "IGNORED_TRANSIENT_END" not in e:
+              raise SystemExit("Post-seek EndReached guard verification failed")
+          engine.write_text(e)
+
+          p = Path("app/src/main/java/com/example/gx1player/MainActivity.kt")
+          s = p.read_text()
+          anchor = "class MainActivity : AppCompatActivity() {"
+          fields = """
+              private var gx1SeekTargetMs = 0L
+              private var gx1SeekActiveKey = android.view.KeyEvent.KEYCODE_UNKNOWN
+              private var gx1SeekWasPlaying = false
+              private var gx1SeekPreviewGeneration = 0
+              private var gx1SeekControllerSuppressUntilMs = 0L
+          """
+          if "private var gx1SeekTargetMs" not in s:
+              if anchor not in s:
+                  raise SystemExit("MainActivity class anchor missing")
+              s = s.replace(anchor, anchor + fields, 1)
+
+          helpers = r'''
+          private fun gx1ControllerIsShowing(): Boolean {
+              if (!::playerView.isInitialized) return false
+              val controller = playerView.findViewById<android.view.View>(androidx.media3.ui.R.id.exo_controller)
+              return playerView.isControllerFullyVisible() ||
+                  (controller != null && controller.visibility == android.view.View.VISIBLE && controller.alpha > 0.01f)
+          }
+
+          private fun gx1SuppressSeekController(durationMs: Long) {
+              if (!::playerView.isInitialized) return
+              gx1SeekControllerSuppressUntilMs = android.os.SystemClock.elapsedRealtime() + durationMs
+              playerView.hideController()
+              for (delay in longArrayOf(0L, 40L, 120L, 250L, 450L, 700L, 1000L, 1400L, 1800L)) {
+                  playerView.postDelayed({
+                      if (::playerView.isInitialized &&
+                          android.os.SystemClock.elapsedRealtime() <= gx1SeekControllerSuppressUntilMs) {
+                          playerView.hideController()
+                      }
+                  }, delay)
+              }
+          }
+
+          private fun gx1ShowSeekFeedback(direction: String) {
+              if (!::playerView.isInitialized) return
+              val root = playerView.parent as? android.widget.FrameLayout ?: return
+              var view = root.findViewWithTag<android.widget.TextView>("gx1_seek_feedback")
+              if (view == null) {
+                  view = android.widget.TextView(this).apply {
+                      tag = "gx1_seek_feedback"
+                      setTextColor(android.graphics.Color.WHITE)
+                      textSize = 24f
+                      typeface = android.graphics.Typeface.DEFAULT_BOLD
+                      gravity = android.view.Gravity.CENTER
+                      setPadding((22 * resources.displayMetrics.density).toInt(),
+                          (14 * resources.displayMetrics.density).toInt(),
+                          (22 * resources.displayMetrics.density).toInt(),
+                          (14 * resources.displayMetrics.density).toInt())
+                      background = android.graphics.drawable.GradientDrawable().apply {
+                          setColor(0xCC111111.toInt())
+                          cornerRadius = 14f * resources.displayMetrics.density
+                      }
+                      isFocusable = false
+                  }
+                  root.addView(view, android.widget.FrameLayout.LayoutParams(
+                      android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                      android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                      android.view.Gravity.CENTER
+                  ))
+              }
+              fun clock(ms: Long): String {
+                  val seconds = ms.coerceAtLeast(0L) / 1000L
+                  val h = seconds / 3600L
+                  val m = (seconds % 3600L) / 60L
+                  val sec = seconds % 60L
+                  return if (h > 0L) String.format("%d:%02d:%02d", h, m, sec)
+                      else String.format("%02d:%02d", m, sec)
+              }
+              val duration = mainVlcEngine?.durationMs() ?: player?.duration ?: 0L
+              view.text = "$direction  ${clock(gx1SeekTargetMs)} / ${clock(duration)}"
+              view.visibility = android.view.View.VISIBLE
+              view.bringToFront()
+          }
+
+          private fun gx1HideSeekFeedback() {
+              if (!::playerView.isInitialized) return
+              (playerView.parent as? android.widget.FrameLayout)
+                  ?.findViewWithTag<android.widget.TextView>("gx1_seek_feedback")
+                  ?.visibility = android.view.View.GONE
+          }
+
+          override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+              val left = event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT
+              val right = event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT
+              if (!left && !right) return super.dispatchKeyEvent(event)
+
+              val engine = mainVlcEngine
+              val media3 = if (engine == null) player else null
+              if ((engine == null && media3 == null) || !::playerView.isInitialized) {
+                  return super.dispatchKeyEvent(event)
+              }
+
+              // Always consume the matching key-up first. Controller visibility/focus can
+              // change as soon as playback is paused, and must never strand the seek overlay.
+              if (event.action == android.view.KeyEvent.ACTION_UP &&
+                  gx1SeekActiveKey == event.keyCode) {
+                  val target = gx1SeekTargetMs
+                  if (engine != null) {
+                      if (gx1SeekWasPlaying) {
+                          engine.play()
+                          engine.seekTo(target, fast = false)
+                      } else {
+                          engine.pause()
+                          engine.seekTo(target, fast = false)
+                      }
+                      mainVlcControllerClock?.seekTo(target)
+                  } else {
+                      media3?.seekTo(target)
+                      if (gx1SeekWasPlaying) media3?.play()
+                  }
+                  gx1SeekActiveKey = android.view.KeyEvent.KEYCODE_UNKNOWN
+                  gx1SeekSessionProgressMs = 0L
+                  gx1SeekWasPlaying = false
+                  gx1SeekPreviewGeneration++
+                  gx1HideSeekFeedback()
+                  gx1SuppressSeekController(500L)
+                  playerView.clearFocus()
+                  return true
+              }
+
+              if (event.action == android.view.KeyEvent.ACTION_DOWN) {
+                  var focus = currentFocus
+                  var focusInsidePlayer = false
+                  while (focus != null) {
+                      if (focus === playerView) { focusInsidePlayer = true; break }
+                      focus = focus.parent as? android.view.View
+                  }
+                  val anotherUiHasFocus = currentFocus != null && !focusInsidePlayer
+                  if (gx1SeekActiveKey == android.view.KeyEvent.KEYCODE_UNKNOWN &&
+                      (gx1ControllerIsShowing() || anotherUiHasFocus)) {
+                      // Menu/controller is open: let DPAD Left/Right navigate its items.
+                      // Seeking is enabled only after the playback controls are hidden.
+                      return super.dispatchKeyEvent(event)
+                  }
+
+                  if (gx1SeekActiveKey == android.view.KeyEvent.KEYCODE_UNKNOWN) {
+                      gx1SeekActiveKey = event.keyCode
+                      // Hide now and again after Media3 processes the DPAD event; it can
+                      // otherwise auto-show the controller briefly on the initial press.
+                      gx1SuppressSeekController(1800L)
+                      playerView.clearFocus()
+                      gx1SeekTargetMs = engine?.currentTimeMs() ?: media3?.currentPosition ?: 0L
+                      gx1SeekWasPlaying = engine?.isPlaying() ?: (media3?.isPlaying == true)
+                      if (gx1SeekWasPlaying) {
+                          if (engine != null) engine.pause() else media3?.pause()
+                      }
+                  }
+                  if (gx1SeekActiveKey != event.keyCode) return true
+
+                  if (event.repeatCount == 0 || event.repeatCount % 4 == 0) {
+                      val step = if (gx1SeekSessionProgressMs < 5 * 60_000L) 10_000L else 60_000L
+                      val duration = engine?.durationMs() ?: media3?.duration ?: 0L
+                      val next = if (left) gx1SeekTargetMs - step else gx1SeekTargetMs + step
+                      gx1SeekTargetMs = if (duration > 0L) next.coerceIn(0L, duration)
+                          else next.coerceAtLeast(0L)
+                      gx1SeekSessionProgressMs += step
+                      if (engine != null) {
+                          // Run LibVLC briefly at each preview position so its decoder
+                          // produces a new picture, then pause while the remote key remains held.
+                          val previewKey = event.keyCode
+                          val previewGeneration = ++gx1SeekPreviewGeneration
+                          engine.play()
+                          engine.seekTo(gx1SeekTargetMs, fast = true)
+                          playerView.postDelayed({
+                              if (gx1SeekActiveKey == previewKey &&
+                                  gx1SeekPreviewGeneration == previewGeneration &&
+                                  mainVlcEngine === engine && engine.isPlaying()) {
+                                  engine.pause()
+                              }
+                          }, 220L)
+                      } else {
+                          media3?.seekTo(gx1SeekTargetMs)
+                      }
+                  }
+                  gx1ShowSeekFeedback(if (left) "⏪" else "⏩")
+                  // PlayerView may auto-show controls after pause/play or a seek; hide
+                  // again on every held-key event so the bar/menu never overlays seeking.
+                  gx1SuppressSeekController(1800L)
+                  return true
+              }
+              return if (gx1SeekActiveKey == event.keyCode) true else super.dispatchKeyEvent(event)
+          }
+          '''
+          pattern = re.compile(r"(?s)    override fun dispatchKeyEvent\(event: android\.view\.KeyEvent\): Boolean \{.*?(?=    private fun startMainLibVlc\(uri: Uri\))")
+          s, n = pattern.subn(lambda _: helpers + "\n", s, count=1)
+          if n != 1:
+              raise SystemExit("Could not replace D-pad seek handler; matches=" + str(n))
+          if "engine.seekTo(target, fast = false)" not in s or "gx1HideSeekFeedback()" not in s or "gx1SeekActiveKey == event.keyCode" not in s:
+              raise SystemExit("Accumulate-on-hold / commit-on-release seek verification failed")
+          controller_anchor = "setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)"
+          if controller_anchor in s and "setControllerShowTimeoutMs(2500)" not in s:
+              s = s.replace(controller_anchor,
+                  controller_anchor + "\n            setControllerAutoShow(false)\n            setControllerShowTimeoutMs(2500)\n            setControllerHideOnTouch(true)", 1)
+          if "setControllerShowTimeoutMs(2500)" not in s:
+              raise SystemExit("Could not configure Media3 controller auto-hide timeout")
+          p.write_text(s)
+          print("Remote seek previews decoded frames while held; release commits the final seek and hides Media3 controls.")
+          PY
+      - name: Route playback Open Video shortcut through GX1 storage browser
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path("app/src/main/java/com/example/gx1player/MainActivity.kt")
+          s = p.read_text()
+          pattern = r'(?s)(tag = "gx1_open_video".*?setOnClickListener\s*\{)\s*chooseLibraryLocation\(\)\s*(\})'
+          s, count = re.subn(pattern, r'\1\n                        openVideoWithGX1Browser()\n                    \2', s, count=1)
+          if count != 1:
+              raise SystemExit(f"Expected the tagged playback Open Video icon handler, found {count}")
+          if "private fun openVideoWithGX1Browser()" not in s:
+              raise SystemExit("GX1 in-app storage browser method is missing")
+          p.write_text(s)
+          print("Playback Open Video icon now calls the GX1 in-app storage browser.")
+          PY
+      - name: Add LibVLC video decoder preference
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: python3 "$GITHUB_WORKSPACE/.github/scripts/add_libvlc_decoder_mode.py"
+      - name: Capture LibVLC video output and Android surface diagnostics
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: python3 "$GITHUB_WORKSPACE/.github/scripts/diagnose_libvlc_video_surface.py"
+      - name: Show Playback Diagnostics in the playback gear menu
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: python3 "$GITHUB_WORKSPACE/.github/scripts/show_playback_diagnostics_menu.py"
+      - name: Add Media3 video decoder preference
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: python3 "$GITHUB_WORKSPACE/.github/scripts/add_media3_video_decoder_preference.py"
+      - name: Synchronize all playback overlay elements
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: python3 "$GITHUB_WORKSPACE/.github/scripts/sync_playback_overlay.py"
+      - name: Add CinePlanet caller-header support to Media3 playback
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: python3 "$GITHUB_WORKSPACE/.github/scripts/add_intent_headers.py"
       - name: Build separate 32-bit and 64-bit ARM APKs
         working-directory: ${{ env.PROJECT_DIR }}
         env:
