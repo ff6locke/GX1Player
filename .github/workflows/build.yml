@@ -6307,21 +6307,32 @@ jobs:
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
           python3 - <<'PY'
+          import re
           from pathlib import Path
           p = Path("app/src/main/java/com/example/gx1player/MainActivity.kt")
           s = p.read_text()
-          old = "              } catch (e: Exception) {\n                  mainVlcEngine?.release()"
-          if old not in s:
-              raise SystemExit("LibVLC start-up catch anchor missing")
-          s = s.replace(old, old.replace("Exception", "Throwable"), 1)
-          write = (
-              "              } catch (e: Throwable) {\n"
-              "                  java.io.File(getExternalFilesDir(null), \"gx1_crash.txt\").appendText(\n"
-              "                      \"=== LIBVLC START FAILED \" + java.util.Date() + \"\\n\" + e.stackTraceToString() + \"\\n\")\n"
-              "                  mainVlcEngine?.release()"
+          if "LIBVLC START FAILED" in s:
+              print("Already patched; skipping.")
+              raise SystemExit(0)
+          pattern = re.compile(
+              r"(?P<indent>[ \t]*)\}\s*catch\s*\(\s*e\s*:\s*(?:Exception|Throwable)\s*\)\s*\{\s*\n"
+              r"(?P<body_indent>[ \t]*)mainVlcEngine\?\.release\(\)"
           )
-          s = s.replace(old.replace("Exception", "Throwable"), write, 1)
-          p.write_text(s)
+          m = pattern.search(s)
+          if not m:
+              for i, line in enumerate(s.splitlines(), 1):
+                  if "mainVlcEngine" in line or "catch (" in line:
+                      print(f"{i}: {line}")
+              raise SystemExit("LibVLC start-up catch anchor missing (see lines above)")
+          indent = m.group("indent")
+          body = m.group("body_indent")
+          write = (
+              f"{indent}}} catch (e: Throwable) {{\n"
+              f'{body}java.io.File(getExternalFilesDir(null), "gx1_crash.txt").appendText(\n'
+              f'{body}    "=== LIBVLC START FAILED " + java.util.Date() + "\\n" + e.stackTraceToString() + "\\n")\n'
+              f"{body}mainVlcEngine?.release()"
+          )
+          p.write_text(s[:m.start()] + write + s[m.end():])
           print("LibVLC start-up catch now catches Throwable")
           PY
       - name: Show VLC startup error
